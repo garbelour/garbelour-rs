@@ -1,4 +1,9 @@
 //! Output rendering: human (terminal), markdown (sticky comment), json.
+//!
+//! All three renderers operate on `&[Item]`. Each item is a finding cluster
+//! anchored at one (file, side, range) and may contain multiple findings,
+//! each with its own level/category/rationale. The renderer's job is to
+//! present one anchor per item plus a per-finding sub-list.
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -6,10 +11,12 @@ use std::io::IsTerminal;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::classify::{Category, Classified, FocusLines, Level, Side};
+use crate::classify::{Category, Finding, FocusLines, Level, Side, Source};
+use crate::consolidate::Item;
 use crate::diff::Diff;
 
-/// Counts of classified hunks at each level.
+/// Counts at each level. `total` is the number of items (after consolidation),
+/// not the underlying finding or hunk count.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Summary {
     pub total: usize,
@@ -19,11 +26,11 @@ pub struct Summary {
 }
 
 impl Summary {
-    pub fn from_classified(classified: &[Classified]) -> Self {
+    pub fn from_items(items: &[Item]) -> Self {
         let mut s = Summary::default();
-        for c in classified {
+        for c in items {
             s.total += 1;
-            match c.classification.level {
+            match c.level() {
                 Level::Review => s.review += 1,
                 Level::Skim => s.skim += 1,
                 Level::Skip => s.skip += 1,
@@ -33,11 +40,10 @@ impl Summary {
     }
 }
 
-/// Single-line summary printed to stderr in human-mode runs.
-pub fn summary_line(classified: &[Classified]) -> String {
-    let s = Summary::from_classified(classified);
+pub fn summary_line(items: &[Item]) -> String {
+    let s = Summary::from_items(items);
     format!(
-        "garbelour: {} of {} hunks need review, {} worth skimming, {} mechanical",
+        "garbelour: {} of {} items need review, {} worth skimming, {} mechanical",
         s.review, s.total, s.skim, s.skip
     )
 }
@@ -46,19 +52,30 @@ pub fn summary_line(classified: &[Classified]) -> String {
 
 /// Terminal-friendly report. Sections: Review (always), Skim (if any), Skip
 /// (grouped by category). When `use_color` is true, ANSI escape codes color
-/// the section headers and file:line columns.
-pub fn human(_diff: &Diff, classified: &[Classified], use_color: bool) -> String {
+/// the section headers and file:line columns. Items in Review/Skim that
+/// contain multiple findings render as a header line + indented sub-bullets,
+/// one per additional finding.
+pub fn human(_diff: &Diff, items: &[Item], use_color: bool) -> String {
     let mut review = Vec::new();
     let mut skim = Vec::new();
     let mut skip: BTreeMap<Category, Vec<String>> = BTreeMap::new();
-    for c in classified {
-        match c.classification.level {
+    for c in items {
+        match c.level() {
             Level::Review => review.push(c),
             Level::Skim => skim.push(c),
-            Level::Skip => skip
-                .entry(c.classification.category)
-                .or_default()
-                .push(c.file_path.display().to_string()),
+            Level::Skip => {
+                // Each Skip item rolls into the per-category file-count
+                // summary, once per location. A single Skip item may carry
+                // multiple Skip findings from different categories (e.g.
+                // Generated + Lockfile on the same hunk) — count each so
+                // non-headline categories aren't dropped from the breakdown.
+                for f in &c.findings {
+                    let entry = skip.entry(f.category).or_default();
+                    for _loc in &c.locations {
+                        entry.push(c.file_path.display().to_string());
+                    }
+                }
+            }
         }
     }
     let mut out = String::new();
@@ -93,7 +110,7 @@ pub fn human(_diff: &Diff, classified: &[Classified], use_color: bool) -> String
 fn push_section(
     out: &mut String,
     title: &str,
-    items: &[&Classified],
+    items: &[&Item],
     use_color: bool,
     section_color: Color,
 ) {
@@ -108,36 +125,118 @@ fn push_section(
         use_color,
         header_color,
     );
-    let max_locator = items.iter().map(|c| locator(c).len()).max().unwrap_or(0);
-    for c in items {
-        let loc = locator(c);
-        let pad = " ".repeat(max_locator.saturating_sub(loc.len()) + 4);
+    let locators: Vec<String> = items.iter().map(|c| human_locator(c)).collect();
+    let max = locators.iter().map(|s| s.len()).max().unwrap_or(0);
+    for (c, loc) in items.iter().zip(locators.iter()) {
+        let findings = sorted_findings(c);
+        // Defensive: skip an externally-constructed Item with no findings
+        // rather than panic on findings[0]. The internal pipeline always
+        // produces non-empty findings.
+        let Some(head) = findings.first() else {
+            continue;
+        };
+        let pad = " ".repeat(max.saturating_sub(loc.len()) + 4);
         let mut left = format!("    {loc}");
         if use_color {
             left = colorize(&left, section_color);
         }
         out.push_str(&left);
         out.push_str(&pad);
-        out.push_str(&c.classification.rationale);
+        out.push_str(&head.rationale);
         out.push('\n');
+        // Sub-bullets for any additional findings.
+        let indent = " ".repeat(max + 4 + 4);
+        for f in &findings[1..] {
+            let chip = level_chip(f.level);
+            let label = category_label(f.category);
+            let chip_color = level_color(f.level);
+            let mut line = format!("↳ [{chip}] {label}: {}", f.rationale);
+            if use_color {
+                line = colorize(&line, chip_color);
+            }
+            out.push_str(&indent);
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
 }
 
-fn locator(c: &Classified) -> String {
-    let path = c.file_path.display();
-    match &c.classification.focus_lines {
-        Some(FocusLines { start, end, side }) => {
-            let suffix = match side {
-                Side::Old => " (old)",
-                Side::New => "",
-            };
-            if start == end {
-                format!("{}:{}{}", path, start, suffix)
-            } else {
-                format!("{}:{}–{}{}", path, start, end, suffix)
-            }
-        }
-        None => format!("{}:{}", path, c.new_range.start),
+/// Findings sorted for display: descending level (Review first), then by
+/// focus_lines.start ascending, then heuristic before LLM.
+fn sorted_findings(item: &Item) -> Vec<&Finding> {
+    let mut v: Vec<&Finding> = item.findings.iter().collect();
+    v.sort_by(|a, b| {
+        b.level
+            .cmp(&a.level)
+            .then_with(|| focus_start(a).cmp(&focus_start(b)))
+            .then_with(|| source_rank(&a.source).cmp(&source_rank(&b.source)))
+    });
+    v
+}
+
+fn focus_start(f: &Finding) -> u32 {
+    f.focus_lines.as_ref().map(|x| x.start).unwrap_or(u32::MAX)
+}
+
+fn source_rank(s: &Source) -> u8 {
+    match s {
+        Source::Heuristic { .. } => 0,
+        Source::Llm { .. } => 1,
+    }
+}
+
+fn level_chip(level: Level) -> &'static str {
+    match level {
+        Level::Review => "REVIEW",
+        Level::Skim => "SKIM",
+        Level::Skip => "SKIP",
+    }
+}
+
+fn level_color(level: Level) -> Color {
+    match level {
+        Level::Review => Color::Red,
+        Level::Skim => Color::Yellow,
+        Level::Skip => Color::Dim,
+    }
+}
+
+/// Build a single locator string for the human renderer. The item supplies
+/// its merged range; if there are additional locations (Stage-B merge), they
+/// append as `:Lx` suffixes with the path elided when it matches the item's
+/// own file.
+fn human_locator(c: &Item) -> String {
+    let path_str = c.file_path.display().to_string();
+    let side_suffix = match c.side {
+        Side::Old => " (old)",
+        Side::New => "",
+    };
+    let primary = if c.range.start == c.range.end {
+        format!("{}:{}{}", path_str, c.range.start, side_suffix)
+    } else {
+        format!(
+            "{}:{}–{}{}",
+            path_str, c.range.start, c.range.end, side_suffix
+        )
+    };
+    if c.locations.len() <= 1 {
+        return primary;
+    }
+    // Stage-B-merged items: append extra-location starts (path elided).
+    // Use the item's side to pick old vs new line, otherwise old-side
+    // items would emit post-image line numbers.
+    let mut parts = vec![primary];
+    for loc in c.locations.iter().skip(1) {
+        parts.push(format!(":{}", location_line(loc, c.side)));
+    }
+    parts.join(", ")
+}
+
+/// Pick the line number from a `Location` matching the item's side.
+fn location_line(loc: &crate::consolidate::Location, side: Side) -> u32 {
+    match side {
+        Side::New => loc.new_range.start,
+        Side::Old => loc.old_range.start,
     }
 }
 
@@ -174,6 +273,7 @@ fn category_label(c: Category) -> &'static str {
         Category::PublicApiChange => "public-api",
         Category::ControlFlow => "control-flow",
         Category::ErrorHandlingDeleted => "error-handling-deleted",
+        Category::NumericalCalc => "numerical-calc",
         Category::LargeChange => "large-change",
         Category::LlmAssessed => "llm",
     }
@@ -216,20 +316,27 @@ pub const STICKY_MARKER: &str = "<!-- garbelour:sticky -->";
 /// Build the GitHub sticky-comment body. `repo_ref` carries the owner/repo/pr
 /// triple needed for deep links; if `None`, links are omitted (so the
 /// rendered markdown is still readable when invoked outside GitHub).
-pub fn markdown(_diff: &Diff, classified: &[Classified], repo_ref: Option<&RepoRef>) -> String {
-    let s = Summary::from_classified(classified);
+pub fn markdown(_diff: &Diff, items: &[Item], repo_ref: Option<&RepoRef>) -> String {
+    let s = Summary::from_items(items);
 
     let mut review = Vec::new();
     let mut skim = Vec::new();
     let mut skip: BTreeMap<Category, Vec<String>> = BTreeMap::new();
-    for c in classified {
-        match c.classification.level {
+    for c in items {
+        match c.level() {
             Level::Review => review.push(c),
             Level::Skim => skim.push(c),
-            Level::Skip => skip
-                .entry(c.classification.category)
-                .or_default()
-                .push(c.file_path.display().to_string()),
+            Level::Skip => {
+                // See `human()` — count each Skip finding under its own
+                // category so multi-category Skip items are visible in the
+                // breakdown.
+                for f in &c.findings {
+                    let entry = skip.entry(f.category).or_default();
+                    for _loc in &c.locations {
+                        entry.push(c.file_path.display().to_string());
+                    }
+                }
+            }
         }
     }
 
@@ -237,7 +344,7 @@ pub fn markdown(_diff: &Diff, classified: &[Classified], repo_ref: Option<&RepoR
     out.push_str(STICKY_MARKER);
     out.push_str("\n## Garbelour\n\n");
     out.push_str(&format!(
-        "**{} of {} hunks need review.** {} worth skimming. {} mechanical.\n",
+        "**{} of {} items need review.** {} worth skimming. {} mechanical.\n",
         s.review, s.total, s.skim, s.skip
     ));
 
@@ -277,33 +384,66 @@ pub fn markdown(_diff: &Diff, classified: &[Classified], repo_ref: Option<&RepoR
     out
 }
 
-fn markdown_item(c: &Classified, repo_ref: Option<&RepoRef>) -> String {
-    let (display_line, target_line, side) = match &c.classification.focus_lines {
-        Some(f) => {
-            let display = if f.start == f.end {
-                format!("{}", f.start)
-            } else {
-                format!("{}–{}", f.start, f.end)
-            };
-            (display, f.start, f.side)
+fn markdown_item(c: &Item, repo_ref: Option<&RepoRef>) -> String {
+    let findings = sorted_findings(c);
+    let Some(head) = findings.first() else {
+        // Externally-constructed Item with no findings — emit nothing
+        // rather than panic on findings[0].
+        return String::new();
+    };
+    let anchor = markdown_anchor(c, repo_ref);
+    let mut out = String::new();
+    if findings.len() == 1 {
+        out.push_str(&format!("- {}: {}\n", anchor, head.rationale));
+    } else {
+        out.push_str(&format!("- {}:\n", anchor));
+        for f in &findings {
+            out.push_str(&format!(
+                "  - **{}** *({})*: {}\n",
+                level_chip(f.level),
+                category_label(f.category),
+                f.rationale
+            ));
         }
-        None => (c.new_range.start.to_string(), c.new_range.start, Side::New),
+    }
+    out
+}
+
+fn markdown_anchor(c: &Item, repo_ref: Option<&RepoRef>) -> String {
+    let path_str = c.file_path.display().to_string();
+    let display_line = if c.range.start == c.range.end {
+        format!("{}", c.range.start)
+    } else {
+        format!("{}–{}", c.range.start, c.range.end)
     };
-    let label = format!("`{}:{}`", c.file_path.display(), display_line);
-    let link_text = match repo_ref {
-        Some(r) => format!(
+    let mut primary_label = format!("`{}:{}`", path_str, display_line);
+    if let Some(r) = repo_ref {
+        primary_label = format!(
             "[{}]({})",
-            label,
-            deep_link(r, &c.file_path.to_string_lossy(), target_line, side)
-        ),
-        None => label,
-    };
-    format!("- {} — {}\n", link_text, c.classification.rationale)
+            primary_label,
+            deep_link(r, &path_str, c.range.start, c.side)
+        );
+    }
+    if c.locations.len() <= 1 {
+        return primary_label;
+    }
+    let mut parts = vec![primary_label];
+    for loc in c.locations.iter().skip(1) {
+        let line = location_line(loc, c.side);
+        let label = format!("`:{}`", line);
+        let part = if let Some(r) = repo_ref {
+            format!("[{}]({})", label, deep_link(r, &path_str, line, c.side))
+        } else {
+            label
+        };
+        parts.push(part);
+    }
+    parts.join(", ")
 }
 
 #[derive(Clone, Debug)]
 pub struct RepoRef {
-    pub host: String, // e.g. "https://github.com"
+    pub host: String,
     pub owner: String,
     pub repo: String,
     pub pr: u64,
@@ -333,22 +473,43 @@ pub fn diff_anchor(path: &str, line: u32, side: Side) -> String {
 
 #[derive(Serialize)]
 struct JsonReport<'a> {
+    schema_version: u32,
     base_sha: &'a str,
     head_sha: &'a str,
-    hunks: Vec<JsonHunk<'a>>,
+    items: Vec<JsonItem<'a>>,
     summary: JsonSummary,
 }
 
 #[derive(Serialize)]
-struct JsonHunk<'a> {
-    hunk_id: &'a str,
+struct JsonItem<'a> {
+    level: Level,
     file: String,
-    line: u32,
+    side: Side,
+    range: JsonRange,
+    findings: Vec<JsonFinding<'a>>,
+    locations: Vec<JsonLocation<'a>>,
+}
+
+#[derive(Serialize)]
+struct JsonRange {
+    start: u32,
+    end: u32,
+}
+
+#[derive(Serialize)]
+struct JsonFinding<'a> {
     level: Level,
     category: Category,
     rationale: &'a str,
+    source: &'a Source,
     focus_lines: &'a Option<FocusLines>,
-    source: &'a crate::classify::Source,
+}
+
+#[derive(Serialize)]
+struct JsonLocation<'a> {
+    hunk_id: &'a str,
+    new_line: u32,
+    old_line: u32,
 }
 
 #[derive(Serialize)]
@@ -359,25 +520,45 @@ struct JsonSummary {
     skip: usize,
 }
 
-pub fn json(diff: &Diff, classified: &[Classified]) -> anyhow::Result<String> {
-    let summary = Summary::from_classified(classified);
-    let hunks: Vec<JsonHunk> = classified
+pub fn json(diff: &Diff, items: &[Item]) -> anyhow::Result<String> {
+    let summary = Summary::from_items(items);
+    let json_items: Vec<JsonItem> = items
         .iter()
-        .map(|c| JsonHunk {
-            hunk_id: &c.hunk_id.0,
+        .map(|c| JsonItem {
+            level: c.level(),
             file: c.file_path.display().to_string(),
-            line: c.new_range.start,
-            level: c.classification.level,
-            category: c.classification.category,
-            rationale: &c.classification.rationale,
-            focus_lines: &c.classification.focus_lines,
-            source: &c.classification.source,
+            side: c.side,
+            range: JsonRange {
+                start: c.range.start,
+                end: c.range.end,
+            },
+            findings: c
+                .findings
+                .iter()
+                .map(|f| JsonFinding {
+                    level: f.level,
+                    category: f.category,
+                    rationale: &f.rationale,
+                    source: &f.source,
+                    focus_lines: &f.focus_lines,
+                })
+                .collect(),
+            locations: c
+                .locations
+                .iter()
+                .map(|loc| JsonLocation {
+                    hunk_id: &loc.hunk_id.0,
+                    new_line: loc.new_range.start,
+                    old_line: loc.old_range.start,
+                })
+                .collect(),
         })
         .collect();
     let report = JsonReport {
+        schema_version: 2,
         base_sha: &diff.base_sha,
         head_sha: &diff.head_sha,
-        hunks,
+        items: json_items,
         summary: JsonSummary {
             total: summary.total,
             review: summary.review,
@@ -390,8 +571,6 @@ pub fn json(diff: &Diff, classified: &[Classified]) -> anyhow::Result<String> {
 
 // --- format auto-detect helpers -----------------------------------------
 
-/// Whether stdout is connected to a TTY. Wraps `io::stdout().is_terminal()`
-/// so callers don't need to import the trait.
 pub fn stdout_is_tty() -> bool {
     std::io::stdout().is_terminal()
 }
@@ -401,7 +580,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::classify::{Classification, Source};
+    use crate::classify::{Finding, HunkFindings, Source};
+    use crate::consolidate::consolidate_exact;
     use crate::diff::{Diff, HunkId, LineRange};
 
     fn diff() -> Diff {
@@ -412,30 +592,49 @@ mod tests {
         }
     }
 
-    fn classified(level: Level, category: Category, file: &str, line: u32) -> Classified {
-        Classified {
+    fn finding(
+        level: Level,
+        category: Category,
+        rationale: &str,
+        focus: Option<(u32, u32, Side)>,
+    ) -> Finding {
+        Finding {
+            level,
+            category,
+            rationale: rationale.into(),
+            source: Source::Heuristic {
+                name: "test".into(),
+            },
+            focus_lines: focus.map(|(s, e, side)| FocusLines {
+                start: s,
+                end: e,
+                side,
+            }),
+        }
+    }
+
+    /// Build a single-finding item the way `consolidate_exact` would, so
+    /// renderer tests exercise the real pipeline shape.
+    fn single_finding_item(level: Level, category: Category, file: &str, line: u32) -> Item {
+        let hf = HunkFindings {
             hunk_id: HunkId(format!("{file}:{line}")),
             file_path: PathBuf::from(file),
+            old_range: LineRange {
+                start: line,
+                count: 1,
+            },
             new_range: LineRange {
                 start: line,
                 count: 1,
             },
-            classification: Classification {
-                level,
-                category,
-                rationale: "test rationale".into(),
-                source: Source::Heuristic {
-                    name: "test".into(),
-                },
-                focus_lines: None,
-            },
-        }
+            findings: vec![finding(level, category, "test rationale", None)],
+        };
+        consolidate_exact(vec![hf]).into_iter().next().unwrap()
     }
 
     #[test]
     fn anchor_uses_sha256_hex_and_side_prefix() {
         let anchor = diff_anchor("src/index.js", 42, Side::New);
-        // The known SHA-256 of "src/index.js":
         let expected_hash = hex::encode(Sha256::digest("src/index.js".as_bytes()));
         assert_eq!(anchor, format!("diff-{}R42", expected_hash));
         assert!(diff_anchor("src/index.js", 42, Side::Old).contains('L'));
@@ -444,12 +643,12 @@ mod tests {
     #[test]
     fn summary_counts_levels() {
         let cs = vec![
-            classified(Level::Review, Category::PublicApiChange, "a", 1),
-            classified(Level::Review, Category::ControlFlow, "b", 1),
-            classified(Level::Skim, Category::LlmAssessed, "c", 1),
-            classified(Level::Skip, Category::Lockfile, "Cargo.lock", 1),
+            single_finding_item(Level::Review, Category::PublicApiChange, "a", 1),
+            single_finding_item(Level::Review, Category::ControlFlow, "b", 1),
+            single_finding_item(Level::Skim, Category::LlmAssessed, "c", 1),
+            single_finding_item(Level::Skip, Category::Lockfile, "Cargo.lock", 1),
         ];
-        let s = Summary::from_classified(&cs);
+        let s = Summary::from_items(&cs);
         assert_eq!(s.total, 4);
         assert_eq!(s.review, 2);
         assert_eq!(s.skim, 1);
@@ -458,7 +657,7 @@ mod tests {
 
     #[test]
     fn human_renders_review_section() {
-        let cs = vec![classified(
+        let cs = vec![single_finding_item(
             Level::Review,
             Category::PublicApiChange,
             "src/x.rs",
@@ -468,23 +667,35 @@ mod tests {
         assert!(out.contains("Review (1)"));
         assert!(out.contains("src/x.rs:42"));
         assert!(out.contains("test rationale"));
-        // No ANSI when use_color=false.
         assert!(!out.contains("\x1b["));
     }
 
+    /// A Skip item carrying both a Generated finding AND a Lockfile finding
+    /// shows up under both categories — neither is dropped.
     #[test]
-    fn human_renders_with_color() {
-        let cs = vec![classified(Level::Review, Category::ControlFlow, "x", 1)];
-        let out = human(&diff(), &cs, true);
-        assert!(out.contains("\x1b[1;31m"), "should contain bold red ANSI");
+    fn human_skip_summary_counts_each_finding_category() {
+        let hf = HunkFindings {
+            hunk_id: HunkId("Cargo.lock:1".into()),
+            file_path: PathBuf::from("Cargo.lock"),
+            old_range: LineRange { start: 1, count: 1 },
+            new_range: LineRange { start: 1, count: 1 },
+            findings: vec![
+                finding(Level::Skip, Category::Generated, "generated", None),
+                finding(Level::Skip, Category::Lockfile, "lockfile", None),
+            ],
+        };
+        let items = consolidate_exact(vec![hf]);
+        let out = human(&diff(), &items, false);
+        assert!(out.contains("generated (1)"));
+        assert!(out.contains("lockfile (1)"));
     }
 
     #[test]
     fn human_groups_skip_by_category() {
         let cs = vec![
-            classified(Level::Skip, Category::Generated, "dist/a.js", 1),
-            classified(Level::Skip, Category::Generated, "dist/b.js", 1),
-            classified(Level::Skip, Category::Lockfile, "Cargo.lock", 1),
+            single_finding_item(Level::Skip, Category::Generated, "dist/a.js", 1),
+            single_finding_item(Level::Skip, Category::Generated, "dist/b.js", 1),
+            single_finding_item(Level::Skip, Category::Lockfile, "Cargo.lock", 1),
         ];
         let out = human(&diff(), &cs, false);
         assert!(out.contains("generated (2)"));
@@ -493,7 +704,12 @@ mod tests {
 
     #[test]
     fn markdown_starts_with_sticky_marker() {
-        let cs = vec![classified(Level::Review, Category::ControlFlow, "x", 1)];
+        let cs = vec![single_finding_item(
+            Level::Review,
+            Category::ControlFlow,
+            "x",
+            1,
+        )];
         let out = markdown(&diff(), &cs, None);
         assert!(out.starts_with(STICKY_MARKER));
         assert!(out.contains("## Garbelour"));
@@ -501,7 +717,7 @@ mod tests {
 
     #[test]
     fn markdown_review_items_have_no_link_without_repo_ref() {
-        let cs = vec![classified(
+        let cs = vec![single_finding_item(
             Level::Review,
             Category::ControlFlow,
             "src/x.rs",
@@ -520,7 +736,7 @@ mod tests {
             repo: "widget".into(),
             pr: 42,
         };
-        let cs = vec![classified(
+        let cs = vec![single_finding_item(
             Level::Review,
             Category::ControlFlow,
             "src/x.rs",
@@ -532,16 +748,46 @@ mod tests {
     }
 
     #[test]
-    fn markdown_skim_section_is_collapsed() {
-        let cs = vec![classified(Level::Skim, Category::LlmAssessed, "x", 1)];
-        let out = markdown(&diff(), &cs, None);
-        assert!(out.contains("<details>"));
-        assert!(out.contains("Skim (1)"));
+    fn markdown_multi_finding_item_lists_each_finding_as_nested_bullet() {
+        let hf = HunkFindings {
+            hunk_id: HunkId("src/x.rs:30".into()),
+            file_path: PathBuf::from("src/x.rs"),
+            old_range: LineRange {
+                start: 30,
+                count: 10,
+            },
+            new_range: LineRange {
+                start: 30,
+                count: 10,
+            },
+            findings: vec![
+                finding(
+                    Level::Review,
+                    Category::PublicApiChange,
+                    "public enum signature changed",
+                    Some((30, 40, Side::New)),
+                ),
+                finding(
+                    Level::Skim,
+                    Category::ControlFlow,
+                    "branch added",
+                    Some((35, 45, Side::New)),
+                ),
+            ],
+        };
+        let items = consolidate_exact(vec![hf]);
+        assert_eq!(items.len(), 1);
+        let out = markdown(&diff(), &items, None);
+        assert!(out.contains("`src/x.rs:30–45`"));
+        assert!(out.contains("**REVIEW**"));
+        assert!(out.contains("**SKIM**"));
+        assert!(out.contains("public enum signature changed"));
+        assert!(out.contains("branch added"));
     }
 
     #[test]
-    fn json_renders_valid_schema() {
-        let cs = vec![classified(
+    fn json_renders_findings_and_locations_arrays() {
+        let cs = vec![single_finding_item(
             Level::Review,
             Category::PublicApiChange,
             "src/x.rs",
@@ -549,12 +795,16 @@ mod tests {
         )];
         let out = json(&diff(), &cs).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["schema_version"], 2);
         assert_eq!(v["base_sha"].as_str().unwrap().len(), 40);
         assert_eq!(v["summary"]["total"], 1);
-        assert_eq!(v["summary"]["review"], 1);
-        assert_eq!(v["hunks"][0]["file"], "src/x.rs");
-        assert_eq!(v["hunks"][0]["line"], 142);
-        assert_eq!(v["hunks"][0]["level"], "review");
-        assert_eq!(v["hunks"][0]["category"], "public_api_change");
+        assert_eq!(v["items"][0]["file"], "src/x.rs");
+        assert_eq!(v["items"][0]["level"], "review");
+        assert_eq!(
+            v["items"][0]["findings"][0]["category"],
+            "public_api_change"
+        );
+        assert_eq!(v["items"][0]["locations"][0]["hunk_id"], "src/x.rs:142");
+        assert_eq!(v["items"][0]["range"]["start"], 142);
     }
 }

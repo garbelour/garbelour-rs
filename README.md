@@ -30,22 +30,30 @@ a TTY, json otherwise.
 | `import_reorder`       | Skip    | Same set of imports, different order                                     |
 | `public_api`           | Review  | `pub` items in Rust, `export` in TS/JS, module-level `def`/`class` in Python |
 | `control_flow`         | Review  | Added / removed / modified `if`, `match`/`switch`, `for`, `while`, `loop`, `return` |
+| `numerical_calc`       | Review  | Non-trivial arithmetic (≥ 2 operators) or calls into `Math.*` / `np.*` / `f64::*` / … |
 | `error_handling`       | Review  | Removed `?`, `try`/`except`, `try`/`catch`, `except` clauses             |
-| `size_threshold`       | Review  | Hunks > 150 changed lines (configurable)                                 |
 
 AST-based classifiers use tree-sitter for Rust, Python, TypeScript, and
 JavaScript. Files in unsupported languages still go through the path-based
-classifiers (generated, lockfile, size).
+classifiers (generated, lockfile).
+
+Large hunks aren't auto-elevated. Size alone is a weak signal; instead, big
+hunks that no other heuristic claims flow through `--llm` for a content-aware
+verdict, or fall back to **review** when the LLM is off.
 
 ## Install
 
-From source:
+To install the CLI via Python pip:
 
 ```sh
-cargo install --path .
+pip install garbelour
 ```
 
-The binary is `garbelour`.
+To instsall the CLI via Rust cargo:
+
+```sh
+cargo install garbelour
+```
 
 
 ## Usage
@@ -95,14 +103,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: cargo install garbelour
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: pip install garbelour
       - run: garbelour review --post-comment --llm
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
 
-`fetch-depth: 0` matters — `git diff` needs both base and head refs in
+`fetch-depth: 0` matters: `git diff` needs both base and head refs in
 the local repo.
 
 
@@ -121,7 +132,7 @@ The provider is auto-detected from whichever API-key env var is present:
 
 Override with `--llm-provider`, `--llm-model`, or `--llm-base-url`.
 
-Without `--llm`, hunks no heuristic claimed default to **review** — the
+Without `--llm`, hunks no heuristic claimed default to **review**: the
 safe option, since the tool hasn't actually evaluated them.
 
 
@@ -134,7 +145,6 @@ fields are optional.
 [classify]
 generated_globs = ["generated/**", "*.auto.ts"]   # merged with defaults
 lockfile_names = ["shrinkwrap.json"]              # merged with defaults
-size_threshold = 150
 
 [llm]
 provider = "anthropic"
@@ -148,7 +158,7 @@ CLI flags override config; config overrides built-in defaults.
 
 `.gitattributes` is also consulted: any path marked `linguist-generated`
 (or `linguist-generated=true`) is treated as generated. Glob patterns in
-`.gitattributes` are not interpreted — fall back to
+`.gitattributes` are not interpreted; fall back to
 `[classify].generated_globs` for those.
 
 
@@ -207,21 +217,23 @@ let pipeline = Pipeline::standard(&PipelineConfig::default())?;
 let (classified, unclassified) = pipeline.run(&mut d);
 ```
 
-## Design notes
-
-- One subprocess to `git diff --raw -z -M -C` for file statuses (rename
-  detection), one to `git diff -U3 -M -C` for hunks (parsed via the
-  `patch` crate). File content for AST classifiers is loaded lazily via
-  `git show`.
-- Heuristics emit only `Skip` or `Review`. `Skim` requires positive
-  evidence — currently only the LLM emits it.
-- `focus_lines` pinpoints the specific line range that triggered each
-  classification, so the markdown deep link lands on the right line, not
-  just the start of the hunk.
-
 
 
 ## What is New in Garbelour
+
+### 0.4.0
+
+Refactored to support multiple findings per hunk.
+
+### 0.3.0
+
+Improved classifier prompt.
+
+Added new classifier for numerical calculations.
+
+### 0.2.0
+
+Extensions to the public interface.
 
 ### 0.1.0
 

@@ -1,10 +1,9 @@
 use clap::Parser;
 
-use crate::classify::{
-    Category, Classification, Classified, Level, Pipeline, PipelineConfig, Source,
-};
+use crate::classify::{Category, Finding, HunkFindings, Level, Pipeline, PipelineConfig, Source};
 use crate::cli::{Cli, ColorChoice, Command, Format, FormatChoice, ReviewArgs};
 use crate::config::Config;
+use crate::consolidate;
 use crate::{classifiers, diff, github, llm, render};
 
 fn build_pipeline_config(args: &ReviewArgs, config: &Config) -> PipelineConfig {
@@ -16,13 +15,10 @@ fn build_pipeline_config(args: &ReviewArgs, config: &Config) -> PipelineConfig {
     lockfile_names.dedup();
     let generated_paths = classifiers::generated::read_gitattributes_generated(&args.repo);
     PipelineConfig {
-        size_threshold: config
-            .classify
-            .size_threshold
-            .unwrap_or(args.size_threshold),
         generated_globs,
         generated_paths,
         lockfile_names,
+        ..PipelineConfig::default()
     }
 }
 
@@ -104,35 +100,66 @@ fn review(args: ReviewArgs) -> anyhow::Result<u8> {
     let pipeline = Pipeline::standard(&pipeline_config)?;
     let (mut classified, unclassified) = pipeline.run(&mut diff);
 
-    if args.llm && !unclassified.is_empty() {
-        let llm_config = llm::detect_provider(
+    let llm_config = if args.llm {
+        Some(llm::detect_provider(
             args.llm_provider
                 .as_deref()
                 .or(config.llm.provider.as_deref()),
             args.llm_model.as_deref().or(config.llm.model.as_deref()),
             args.llm_base_url.as_deref(),
-        )?;
-        let llm_results = llm::classify_hunks(&unclassified, &llm_config)?;
-        classified.extend(llm_results);
+        )?)
+    } else {
+        None
+    };
+
+    let llm_attempted = llm_config.is_some();
+    if let Some(cfg) = &llm_config {
+        if !unclassified.is_empty() {
+            let llm_results = llm::classify_hunks(&unclassified, cfg)?;
+            // Defensive merge: if the LLM somehow produced findings for a
+            // hunk that already has heuristic findings, append rather than
+            // duplicating. Per design we only ask the LLM for unclassified
+            // hunks, so this branch should be a no-op — but cheap to keep.
+            for hf in llm_results {
+                if let Some(existing) = classified.iter_mut().find(|c| c.hunk_id == hf.hunk_id) {
+                    existing.findings.extend(hf.findings);
+                } else {
+                    classified.push(hf);
+                }
+            }
+        }
     }
 
     for u in &unclassified {
         if !classified.iter().any(|c| c.hunk_id == u.hunk_id) {
-            classified.push(Classified {
+            let rationale = if llm_attempted {
+                "no heuristic match and LLM declined to verdict: defaulting to review"
+            } else {
+                "no heuristic match and LLM not run: defaulting to review"
+            };
+            classified.push(HunkFindings {
                 hunk_id: u.hunk_id.clone(),
                 file_path: u.file_path.clone(),
+                old_range: u.old_range.clone(),
                 new_range: u.new_range.clone(),
-                classification: Classification {
+                findings: vec![Finding {
                     level: Level::Review,
                     category: Category::LlmAssessed,
-                    rationale: "no heuristic match and LLM not run — defaulting to review".into(),
+                    rationale: rationale.into(),
                     source: Source::Heuristic {
                         name: "default".into(),
                     },
                     focus_lines: None,
-                },
+                }],
             });
         }
+    }
+
+    // Stage A: always-on mechanical dedup.
+    let mut items = consolidate::consolidate_exact(classified);
+    // Stage B: LLM-driven grouping of same-finding repeats.
+    if let Some(cfg) = &llm_config {
+        items = consolidate::consolidate_llm(items, cfg)?;
     }
 
     let format = resolve_format(&args);
@@ -140,12 +167,12 @@ fn review(args: ReviewArgs) -> anyhow::Result<u8> {
 
     match format {
         Format::Human => {
-            eprintln!("{}", render::summary_line(&classified));
-            print!("{}", render::human(&diff, &classified, use_color));
+            eprintln!("{}", render::summary_line(&items));
+            print!("{}", render::human(&diff, &items, use_color));
         }
         Format::Markdown => {
             let repo_ref = build_repo_ref(&args, event.as_ref());
-            let body = render::markdown(&diff, &classified, repo_ref.as_ref());
+            let body = render::markdown(&diff, &items, repo_ref.as_ref());
             if args.post_comment {
                 let client = github::GitHubClient::from_env()?;
                 let pr = repo_ref.as_ref().ok_or_else(|| {
@@ -158,7 +185,7 @@ fn review(args: ReviewArgs) -> anyhow::Result<u8> {
             }
         }
         Format::Json => {
-            let json = render::json(&diff, &classified)?;
+            let json = render::json(&diff, &items)?;
             println!("{json}");
         }
     }
